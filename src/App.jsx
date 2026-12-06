@@ -256,6 +256,7 @@ const Icon = ({ name, size = 18, color = "currentColor" }) => {
     medical: "M4.318 6.318a4.5 4.5 0 000 6.364L12 20.364l7.682-7.682a4.5 4.5 0 00-6.364-6.364L12 7.636l-1.318-1.318a4.5 4.5 0 00-6.364 0z",
     eye: "M15 12a3 3 0 11-6 0 3 3 0 016 0z M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z",
     menu: "M4 6h16M4 12h16M4 18h16",
+    teachers: "M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z M17 11l1.5 1.5L21 10",
   };
   return (
     <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
@@ -2207,11 +2208,146 @@ function CollectorModal({ child, onConfirm, onClose }) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// TEACHER ATTENDANCE — who served each Sunday (tick list, no check-out)
+// Stored separately from children's attendance at teacherAttendance/{sessionKey}/{uid}
+// ─────────────────────────────────────────────────────────────────────────────
+function timeOf(ms) { return ms ? new Date(ms).toTimeString().slice(0, 5) : ""; }
+
+function TeacherAttendance({ currentUser, teacherName, sessionKey, sessionDate, isSunday }) {
+  const [teachers, setTeachers] = useState([]);
+  const [present, setPresent] = useState({});
+  const [history, setHistory] = useState({});
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(null);
+  const [openWeek, setOpenWeek] = useState(null);
+
+  useEffect(() => {
+    const onErr = e => { console.error(e); setError("Couldn't load teacher attendance. Check your connection and try again."); setLoading(false); };
+    const unsubT = onValue(dbRef(db, orgPath("teachers")), snap => {
+      const d = snap.val() || {};
+      setTeachers(Object.entries(d).map(([k, t]) => ({ ...t, id: t.uid || k })).filter(t => t.name || t.email)
+        .sort((a, b) => (a.name || a.email || "").localeCompare(b.name || b.email || "")));
+      setLoading(false);
+    }, onErr);
+    const unsubP = onValue(dbRef(db, orgPath(`teacherAttendance/${sessionKey}`)), snap => setPresent(snap.val() || {}), onErr);
+    get(query(dbRef(db, orgPath("teacherAttendance")), orderByKey(), limitToLast(9)))
+      .then(snap => setHistory(snap.val() || {})).catch(() => {});
+    return () => { unsubT(); unsubP(); };
+  }, [sessionKey]);
+
+  const toggle = async t => {
+    if (!isSunday || busy) return;
+    setBusy(t.id); setError("");
+    const r = dbRef(db, orgPath(`teacherAttendance/${sessionKey}/${t.id}`));
+    try {
+      if (present[t.id]) await remove(r);
+      else await set(r, { name: t.name || t.email, markedBy: teacherName, markedAt: Date.now(), auto: false });
+    } catch (e) { console.error(e); setError("That didn't save. Check your connection and try again."); }
+    setBusy(null);
+  };
+
+  const presentCount = teachers.filter(t => present[t.id]).length;
+  const pct = teachers.length ? Math.round(presentCount / teachers.length * 100) : 0;
+  const card = { background: "rgba(255,255,255,0.88)", backdropFilter: "blur(16px)", WebkitBackdropFilter: "blur(16px)", border: "1px solid rgba(255,255,255,0.95)", borderRadius: 16, boxShadow: "0 2px 12px rgba(26,39,68,0.07)" };
+  const pastWeeks = Object.keys(history).filter(k => k !== sessionKey).sort().reverse().slice(0, 8);
+  const nameFor = (id, rec) => teachers.find(t => t.id === id)?.name || rec?.name || "Former teacher";
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 16, fontFamily: FONT }}>
+      {/* Summary */}
+      <div style={{ ...card, padding: "18px 20px" }}>
+        <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+          <div>
+            <div style={{ fontSize: 15, fontWeight: 700, color: "#1A2744" }}>Teachers present</div>
+            <div style={{ fontSize: 12, color: T.slate500, marginTop: 2 }}>
+              {isSunday ? "Today" : "Last Sunday"} · {formatShortDate(sessionDate)}
+            </div>
+          </div>
+          <div style={{ fontSize: 26, fontWeight: 800, color: T.teal, lineHeight: 1 }}>
+            {presentCount}<span style={{ fontSize: 14, fontWeight: 600, color: T.slate400 }}> of {teachers.length}</span>
+          </div>
+        </div>
+        <div style={{ marginTop: 12, height: 6, borderRadius: 3, background: "rgba(2,132,199,0.12)", overflow: "hidden" }}>
+          <div style={{ width: `${pct}%`, height: "100%", background: T.teal, borderRadius: 3, transition: "width .3s" }} />
+        </div>
+        <p style={{ margin: "12px 0 0", fontSize: 12, color: T.slate500, lineHeight: 1.5 }}>
+          {isSunday
+            ? "Tap a name to mark a teacher present. Teachers are also marked present automatically the first time they check in a child today."
+            : "Teacher attendance can be marked on Sundays. This shows who served last Sunday."}
+        </p>
+      </div>
+
+      {error && <div style={{ padding: "10px 14px", borderRadius: 10, background: T.redLight, color: T.red, fontSize: 13 }}>{error}</div>}
+
+      {/* Tick list */}
+      <div style={{ ...card, overflow: "hidden" }}>
+        {loading && <p style={{ padding: 20, margin: 0, color: T.slate400, fontSize: 13 }}>Loading teachers…</p>}
+        {!loading && teachers.length === 0 && <p style={{ padding: 20, margin: 0, color: T.slate400, fontSize: 13 }}>No teachers yet. Admins can invite teachers from the Admin tab.</p>}
+        {teachers.map((t, i) => {
+          const rec = present[t.id];
+          const isMe = t.id === currentUser?.uid;
+          const sub = rec
+            ? (rec.auto ? `Marked automatically at ${timeOf(rec.markedAt)} when they checked in a child` : `Marked by ${rec.markedBy === teacherName ? "you" : rec.markedBy} at ${timeOf(rec.markedAt)}`)
+            : (isSunday ? "Not marked yet" : "Not present");
+          return (
+            <button key={t.id} onClick={() => toggle(t)} disabled={!isSunday || busy === t.id}
+              aria-pressed={!!rec}
+              style={{ display: "flex", alignItems: "center", gap: 12, width: "100%", minHeight: 60, padding: "10px 16px", border: "none", borderTop: i ? "1px solid rgba(26,39,68,0.06)" : "none", background: rec ? "rgba(2,132,199,0.05)" : "transparent", cursor: isSunday ? "pointer" : "default", textAlign: "left", fontFamily: FONT, opacity: busy === t.id ? 0.6 : 1 }}>
+              <Avatar child={{ name: t.name || t.email }} size={36} />
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div style={{ fontSize: 14, fontWeight: 600, color: "#1A2744", display: "flex", alignItems: "center", gap: 6 }}>
+                  <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{t.name || t.email}</span>
+                  {isMe && <span style={{ fontSize: 11, fontWeight: 600, color: T.teal, background: "rgba(2,132,199,0.1)", padding: "1px 8px", borderRadius: 20 }}>You</span>}
+                </div>
+                <div style={{ fontSize: 12, color: rec ? T.slate500 : T.slate400, marginTop: 2 }}>{sub}</div>
+              </div>
+              <div style={{ width: 26, height: 26, borderRadius: 8, flexShrink: 0, display: "flex", alignItems: "center", justifyContent: "center",
+                border: rec ? "none" : `2px solid ${T.slate300}`, background: rec ? T.teal : "#fff", transition: "all .15s" }}>
+                {rec && <Icon name="check" size={16} color="#fff" />}
+              </div>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Previous Sundays */}
+      {pastWeeks.length > 0 && (
+        <div style={{ ...card, overflow: "hidden" }}>
+          <div style={{ padding: "14px 18px", fontSize: 14, fontWeight: 700, color: "#1A2744", borderBottom: "1px solid rgba(26,39,68,0.06)" }}>Previous Sundays</div>
+          {pastWeeks.map(k => {
+            const day = history[k] || {};
+            const ids = Object.keys(day);
+            const open = openWeek === k;
+            return (
+              <div key={k} style={{ borderTop: "1px solid rgba(26,39,68,0.04)" }}>
+                <button onClick={() => setOpenWeek(open ? null : k)}
+                  style={{ display: "flex", alignItems: "center", width: "100%", padding: "12px 18px", border: "none", background: "transparent", cursor: "pointer", fontFamily: FONT, textAlign: "left", gap: 10 }}>
+                  <span style={{ flex: 1, fontSize: 13, fontWeight: 600, color: T.slate700 }}>{formatShortDate(new Date(k + "T12:00:00"))}</span>
+                  <span style={{ fontSize: 13, color: T.slate500 }}>{ids.length} teacher{ids.length === 1 ? "" : "s"}</span>
+                  <span style={{ display: "flex", transform: open ? "rotate(180deg)" : "none", transition: "transform .15s" }}><Icon name="chevronDown" size={14} color={T.slate400} /></span>
+                </button>
+                {open && (
+                  <div style={{ padding: "0 18px 14px", fontSize: 13, color: T.slate600, lineHeight: 1.7 }}>
+                    {ids.map(id => nameFor(id, day[id])).sort().join(", ") || "Nobody marked"}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // SIDEBAR
 // ─────────────────────────────────────────────────────────────────────────────
 function Sidebar({ tab, setTab, teacherName, onSignOut, isAdmin, mobile, onClose }) {
   const nav = [
     { id: "checkin", icon: "checkin", label: "Check-In" },
+    { id: "teachers", icon: "teachers", label: "Teachers" },
     { id: "children", icon: "children", label: "Children" },
     { id: "calendar", icon: "calendar", label: "Calendar" },
     { id: "dashboard", icon: "dashboard", label: "Dashboard" },
@@ -2396,6 +2532,19 @@ export default function App() {
     await set(dbRef(db, orgPath(`activityLog/${Date.now()}`)), entry);
   };
 
+  // Teacher attendance: mark the signed-in teacher present the first time they
+  // check a child in on a Sunday. Fire-and-forget — must never block check-in.
+  const selfMarkedRef = useRef(null);
+  const markSelfPresent = async () => {
+    if (!isSunday || !user || selfMarkedRef.current === sessionKey) return;
+    selfMarkedRef.current = sessionKey;
+    try {
+      const r = dbRef(db, orgPath(`teacherAttendance/${sessionKey}/${user.uid}`));
+      const snap = await get(r);
+      if (!snap.exists()) await set(r, { name: teacherName, markedBy: teacherName, markedAt: Date.now(), auto: true });
+    } catch (e) { selfMarkedRef.current = null; console.error("Teacher auto-mark failed:", e); }
+  };
+
   const toggleIn = async childId => {
     const child = children.find(c => c.id === childId);
     const day = { ...(attendance[sessionKey] || {}) };
@@ -2408,7 +2557,7 @@ export default function App() {
     // Save attendance first — always
     await set(dbRef(db, orgPath(`attendance/${sessionKey}`)), day);
     // Log activity separately — don't let it block check-in
-    if (isCheckIn) { try { await logActivity("Check In", child?.name); } catch {} }
+    if (isCheckIn) { markSelfPresent(); try { await logActivity("Check In", child?.name); } catch {} }
   };
 
   const checkOut = async (childId, collectorName) => {
@@ -3216,6 +3365,10 @@ export default function App() {
           })()}
 
           {/* ── ACTIVITY LOG ─────────────────────────────────────────────────── */}
+          {tab === "teachers" && (
+            <TeacherAttendance currentUser={user} teacherName={teacherName} sessionKey={sessionKey} sessionDate={sessionDate} isSunday={isSunday} />
+          )}
+
           {tab === "activity" && (
             <div>
               <p style={{ fontSize: 13, color: T.slate400, marginBottom: 20 }}>A safeguarding record of all check-in and check-out activity.</p>
@@ -3293,7 +3446,7 @@ export default function App() {
             sessionAtt={sessionAtt}
             teacherName={teacherName}
             onClose={() => setModal(null)}
-            onCheckIn={() => {}}
+            onCheckIn={markSelfPresent}
           />
         </Modal>
       )}
