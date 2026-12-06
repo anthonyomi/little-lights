@@ -9,7 +9,7 @@ import {
   orderByKey, orderByChild, equalTo, limitToLast, query,
 } from "firebase/database";
 import {
-  getStorage, ref as storageRef, uploadBytes, getDownloadURL, deleteObject,
+  getStorage, ref as storageRef, uploadBytes, getDownloadURL, deleteObject, getBlob, updateMetadata,
 } from "firebase/storage";
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -256,6 +256,7 @@ const Icon = ({ name, size = 18, color = "currentColor" }) => {
     medical: "M4.318 6.318a4.5 4.5 0 000 6.364L12 20.364l7.682-7.682a4.5 4.5 0 00-6.364-6.364L12 7.636l-1.318-1.318a4.5 4.5 0 00-6.364 0z",
     eye: "M15 12a3 3 0 11-6 0 3 3 0 016 0z M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z",
     menu: "M4 6h16M4 12h16M4 18h16",
+    camera: "M3 9a2 2 0 012-2h.93a2 2 0 001.664-.89l.812-1.22A2 2 0 0110.07 4h3.86a2 2 0 011.664.89l.812 1.22A2 2 0 0018.07 7H19a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2V9z M15 13a3 3 0 11-6 0 3 3 0 016 0z",
     teachers: "M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z M17 11l1.5 1.5L21 10",
   };
   return (
@@ -284,6 +285,79 @@ function Avatar({ child, size = 40, photoUrl = null }) {
 // Without this, scrolling into a list of 40+ children fires 40+ simultaneous
 // Storage requests + image decodes, spiking RAM and crashing Chrome on low-RAM
 // Android devices (Samsung Galaxy Tab A, 2 GB).
+// Photos used to be uploaded straight from the phone camera (often 2–5 MB each) and
+// looked up with a separate getDownloadURL call every session. Now every upload is
+// shrunk to ≤640px JPEG (~50–90 KB), stored with a long cache lifetime, and its URL is
+// saved on the record (photoUrl) so lists show it with no extra lookup.
+// photoUrl: string = has photo · "" = no photo · undefined = not yet known (legacy).
+const PHOTO_CACHE_CONTROL = "public, max-age=31536000";
+
+async function shrinkImage(file, max = 640, quality = 0.82) {
+  try {
+    const src = URL.createObjectURL(file);
+    const img = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = src; });
+    const scale = Math.min(1, max / Math.max(img.naturalWidth, img.naturalHeight));
+    const w = Math.max(1, Math.round(img.naturalWidth * scale)), h = Math.max(1, Math.round(img.naturalHeight * scale));
+    const c = document.createElement("canvas"); c.width = w; c.height = h;
+    const ctx = c.getContext("2d"); ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, w, h); ctx.drawImage(img, 0, 0, w, h);
+    URL.revokeObjectURL(src);
+    const blob = await new Promise(r => c.toBlob(r, "image/jpeg", quality));
+    return blob && blob.size < file.size ? blob : file;
+  } catch { return file; }
+}
+
+// Upload a photo (shrinking it first) and return its download URL.
+// The old file is deleted first so the new one gets a fresh URL — otherwise the
+// long browser cache could keep showing the previous photo.
+async function uploadPhoto(path, file) {
+  const small = await shrinkImage(file);
+  const meta = { cacheControl: PHOTO_CACHE_CONTROL, contentType: small === file ? (file.type || "image/jpeg") : "image/jpeg" };
+  const r = storageRef(storage, path);
+  try { await deleteObject(r); } catch {}
+  await uploadBytes(r, small, meta);
+  return await getDownloadURL(r);
+}
+
+// One-off admin tool: shrink photos uploaded before compression existed and save
+// each child's photo URL on their record. Shrinking needs the photo bytes in the
+// browser; if the storage bucket blocks that, URLs are still saved and caching set.
+async function optimiseChildPhotos(children, onProgress) {
+  const res = { total: 0, shrunk: 0, linked: 0, none: 0, failed: 0, blocked: false };
+  const todo = children.filter(c => c.id && !c.photoOptimised);
+  for (let i = 0; i < todo.length; i++) {
+    const c = todo[i];
+    onProgress && onProgress(i + 1, todo.length);
+    const r = storageRef(storage, `photos/${c.id}`);
+    let url;
+    try { url = await getDownloadURL(r); }
+    catch (e) {
+      if (e?.code === "storage/object-not-found") { await update(dbRef(db, orgPath(`children/${c.id}`)), { photoUrl: "", photoOptimised: true }).catch(() => {}); res.none++; }
+      else res.failed++;
+      continue;
+    }
+    res.total++;
+    let shrunk = false;
+    if (!res.blocked) {
+      let blob = null;
+      try { blob = await getBlob(r); } catch { res.blocked = true; }
+      if (blob) {
+        const small = await shrinkImage(blob);
+        if (small !== blob && small.size < blob.size * 0.8) {
+          try { url = await uploadPhoto(`photos/${c.id}`, small); shrunk = true; }
+          catch { try { await uploadBytes(r, blob, { contentType: blob.type || "image/jpeg", cacheControl: PHOTO_CACHE_CONTROL }); url = await getDownloadURL(r); } catch {} }
+        }
+      }
+    }
+    if (!shrunk) { try { await updateMetadata(r, { cacheControl: PHOTO_CACHE_CONTROL }); } catch {} }
+    try {
+      await update(dbRef(db, orgPath(`children/${c.id}`)), shrunk ? { photoUrl: url, photoOptimised: true } : { photoUrl: url });
+      delete photoCache[c.id];
+      shrunk ? res.shrunk++ : res.linked++;
+    } catch { res.failed++; }
+  }
+  return res;
+}
+
 const MAX_CONCURRENT_PHOTOS = 8;
 const photoCache = {};       // childId → url (or "error")
 const photoQueue = [];       // [{childId, resolve}]
@@ -295,8 +369,15 @@ function drainPhotoQueue() {
     const { childId } = photoQueue.shift();
     photoRunning++;
     getDownloadURL(storageRef(storage, `photos/${childId}`))
-      .then(url => { photoCache[childId] = url; })
-      .catch(() => { photoCache[childId] = "error"; })
+      .then(url => {
+        photoCache[childId] = url;
+        // Save the URL on the record so nobody has to look it up again
+        update(dbRef(db, orgPath(`children/${childId}`)), { photoUrl: url }).catch(() => {});
+      })
+      .catch(e => {
+        photoCache[childId] = "error";
+        if (e?.code === "storage/object-not-found") update(dbRef(db, orgPath(`children/${childId}`)), { photoUrl: "" }).catch(() => {});
+      })
       .finally(() => {
         photoRunning--;
         const cbs = photoCallbacks[childId] || [];
@@ -320,13 +401,14 @@ function fetchPhotoUrl(childId, callback) {
   drainPhotoQueue();
 }
 
-function usePhotoUrl(childId) {
+function usePhotoUrl(childId, knownUrl) {
   const [url, setUrl] = useState(null);
+  const known = typeof knownUrl === "string";
   useEffect(() => {
-    if (!childId) return;
+    if (!childId || known) return;
     fetchPhotoUrl(childId, u => setUrl(u));
-  }, [childId]);
-  return url;
+  }, [childId, known]);
+  return known ? knownUrl || null : url;
 }
 
 // Lazy-loading avatar: only fetches the photo when the element scrolls into view,
@@ -350,12 +432,14 @@ function ChildAvatar({ child, size = 40 }) {
     return () => obs.disconnect();
   }, []);
 
+  const known = typeof child?.photoUrl === "string";
   useEffect(() => {
-    if (!visible || !child?.id) return;
+    if (!visible || !child?.id || known) return;
     fetchPhotoUrl(child.id, u => setUrl(u));
-  }, [visible, child?.id]);
+  }, [visible, child?.id, known]);
 
-  return <span ref={ref}><Avatar child={child} size={size} photoUrl={url} /></span>;
+  const shown = known ? (visible ? child.photoUrl || null : null) : url;
+  return <span ref={ref}><Avatar child={child} size={size} photoUrl={shown} /></span>;
 }
 
 function Badge({ label, color, bg }) {
@@ -512,6 +596,7 @@ function ChildForm({ initial, onSave, onClose, allChildren }) {
   const fileRef = useRef();
 
   useEffect(() => {
+    if (typeof initial?.photoUrl === "string") { setPhotoPreview(initial.photoUrl || null); return; }
     if (initial?.id) {
       getDownloadURL(storageRef(storage, `photos/${initial.id}`)).then(url => setPhotoPreview(url)).catch(() => {});
     }
@@ -524,7 +609,7 @@ function ChildForm({ initial, onSave, onClose, allChildren }) {
     const reader = new FileReader();
     reader.onload = ev => setPhotoPreview(ev.target.result);
     reader.readAsDataURL(file);
-    setForm(p => ({ ...p, _photoFile: file }));
+    setForm(p => ({ ...p, _photoFile: file, _removePhoto: false }));
   };
 
   const handleSave = async () => {
@@ -538,12 +623,16 @@ function ChildForm({ initial, onSave, onClose, allChildren }) {
     if (Object.keys(errors).length > 0) { setFormErrors(errors); return; }
 
     const id = form.id || uid();
-    if (form._photoFile) {
+    const { _photoFile, _removePhoto, ...data } = form;
+    if (_photoFile) {
       setUploading(true);
-      try { await uploadBytes(storageRef(storage, `photos/${id}`), form._photoFile); } catch {}
+      try { data.photoUrl = await uploadPhoto(`photos/${id}`, _photoFile); data.photoOptimised = true; delete photoCache[id]; }
+      catch (e) { console.error("Photo upload failed:", e); }
       setUploading(false);
+    } else if (_removePhoto) {
+      try { await deleteObject(storageRef(storage, `photos/${id}`)); } catch {}
+      data.photoUrl = ""; data.photoOptimised = true; delete photoCache[id];
     }
-    const { _photoFile, ...data } = form;
     const age = data.dob ? getAge(data.dob) : data.age;
     onSave({ ...data, id, age });
   };
@@ -577,7 +666,7 @@ function ChildForm({ initial, onSave, onClose, allChildren }) {
         }
         <div>
           <Btn variant="secondary" small onClick={() => fileRef.current.click()}>{photoPreview ? "Change photo" : "Upload photo"}</Btn>
-          {photoPreview && <Btn variant="ghost" small onClick={() => { setPhotoPreview(null); setForm(p => ({ ...p, _photoFile: null })); }} style={{ marginLeft: 8, color: T.red }}>Remove</Btn>}
+          {photoPreview && <Btn variant="ghost" small onClick={() => { setPhotoPreview(null); setForm(p => ({ ...p, _photoFile: null, _removePhoto: true })); }} style={{ marginLeft: 8, color: T.red }}>Remove</Btn>}
           <input ref={fileRef} type="file" accept="image/*" style={{ display: "none" }} onChange={handlePhoto} />
           <p style={{ margin: "6px 0 0", fontSize: 12, color: T.slate400 }}>JPG, PNG or GIF</p>
         </div>
@@ -1154,7 +1243,7 @@ function QRScanner({ children, attendance, sessionKey, sessionAtt, teacherName, 
 }
 
 function ChildDetail({ child, onClose, onEdit, onDelete, allChildren, attendance, historyLoaded }) {
-  const photo = usePhotoUrl(child?.id);
+  const photo = usePhotoUrl(child?.id, child?.photoUrl);
   const group = getAgeGroup(liveAge(child));
   const absent = weeksAbsent(child.id, attendance, child.enrolled);
   const birthday = isBirthdayThisWeek(child.dob);
@@ -1743,6 +1832,36 @@ function SuperAdminPortal({ currentUser }) {
 // ─────────────────────────────────────────────────────────────────────────────
 // ADMIN PANEL
 // ─────────────────────────────────────────────────────────────────────────────
+function PhotoOptimiser({ children = [] }) {
+  const [state, setState] = useState("idle");
+  const [progress, setProgress] = useState([0, 0]);
+  const [result, setResult] = useState(null);
+  const remaining = children.filter(c => !c.photoOptimised).length;
+  const run = async () => {
+    setState("running"); setResult(null);
+    const r = await optimiseChildPhotos(children, (i, n) => setProgress([i, n]));
+    setResult(r); setState("done");
+  };
+  return (
+    <div style={{ background: "rgba(255,255,255,0.88)", backdropFilter: "blur(16px)", WebkitBackdropFilter: "blur(16px)", border: "1px solid rgba(255,255,255,0.95)", borderRadius: 14, padding: 14, marginBottom: 16, boxShadow: "0 2px 10px rgba(26,39,68,0.07)" }}>
+      <div style={{ fontSize: 14, fontWeight: 700, color: "#1A2744" }}>Speed up children's photos</div>
+      <p style={{ margin: "4px 0 12px", fontSize: 12, color: T.slate500, lineHeight: 1.5 }}>
+        New photos are shrunk automatically. This one-off tidy-up shrinks photos added before that, so lists load faster on every device.
+        {remaining > 0 ? ` ${remaining} ${remaining === 1 ? "child" : "children"} still to check.` : " All done."}
+      </p>
+      {state === "running" && <p style={{ margin: "0 0 10px", fontSize: 13, color: T.slate600 }}>Working… {progress[0]} of {progress[1]}. Keep this page open.</p>}
+      {result && (
+        <p style={{ margin: "0 0 10px", fontSize: 13, color: T.slate600, lineHeight: 1.5 }}>
+          {result.shrunk} photo{result.shrunk === 1 ? "" : "s"} shrunk, {result.linked} sped up without shrinking, {result.none} with no photo.
+          {result.failed > 0 && ` ${result.failed} couldn't be reached — run it again later.`}
+          {result.blocked && " Your photo storage blocked shrinking existing photos from the browser, so those were sped up by caching only."}
+        </p>
+      )}
+      <Btn small onClick={run} disabled={state === "running" || remaining === 0}>{state === "running" ? "Working…" : "Speed up photos"}</Btn>
+    </div>
+  );
+}
+
 function AdminPanel({ currentUser, children = [], attendance = {}, sessionKey = "" }) {
   const [teachers, setTeachers] = useState([]);
   const [newEmail, setNewEmail] = useState("");
@@ -1753,7 +1872,7 @@ function AdminPanel({ currentUser, children = [], attendance = {}, sessionKey = 
 
   useEffect(() => {
     const tRef = dbRef(db, orgPath("teachers"));
-    const unsub = onValue(tRef, snap => { const data = snap.val(); setTeachers(data ? Object.values(data) : []); });
+    const unsub = onValue(tRef, snap => { const data = snap.val(); setTeachers(data ? Object.entries(data).map(([k, t]) => ({ ...t, id: t.uid || k, _key: k })) : []); });
     return () => unsub();
   }, []);
 
@@ -1819,8 +1938,8 @@ function AdminPanel({ currentUser, children = [], attendance = {}, sessionKey = 
         {teachers.length === 0 && <p style={{ color: T.slate400, fontSize: 13 }}>No teachers added yet.</p>}
         <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
           {teachers.map(t => (
-            <div key={t.uid} style={{ display: "flex", alignItems: "center", gap: 10, padding: "8px 10px", background: "rgba(255,255,255,0.88)", backdropFilter: "blur(12px)", WebkitBackdropFilter: "blur(12px)", borderRadius: 10, border: "1px solid rgba(255,255,255,0.95)", boxShadow: "0 1px 6px rgba(26,39,68,0.06)" }}>
-              <Avatar child={{ name: t.name }} size={30} />
+            <div key={t.id} style={{ display: "flex", alignItems: "center", gap: 10, padding: "8px 10px", background: "rgba(255,255,255,0.88)", backdropFilter: "blur(12px)", WebkitBackdropFilter: "blur(12px)", borderRadius: 10, border: "1px solid rgba(255,255,255,0.95)", boxShadow: "0 1px 6px rgba(26,39,68,0.06)" }}>
+              <TeacherPhoto teacher={t} size={34} editable onError={setError} />
               <div style={{ flex: 1, minWidth: 0 }}>
                 <div style={{ fontWeight: 500, fontSize: 13, color: T.slate800 }}>{t.name} {t.uid === currentUser.uid && <Badge label="You" bg={T.tealLight} color={T.tealDark} />}</div>
                 <div style={{ fontSize: 11, color: T.slate400, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{t.email}</div>
@@ -1850,6 +1969,7 @@ function AdminPanel({ currentUser, children = [], attendance = {}, sessionKey = 
       </div>
 
       {/* ── 3. CHECK-IN MANAGEMENT ─────────────────────── */}
+      <PhotoOptimiser children={children} />
       <CheckInManager children={children} attendance={attendance} sessionKey={sessionKey} />
 
     </div>
@@ -2211,6 +2331,36 @@ function CollectorModal({ child, onConfirm, onClose }) {
 // TEACHER ATTENDANCE — who served each Sunday (tick list, no check-out)
 // Stored separately from children's attendance at teacherAttendance/{sessionKey}/{uid}
 // ─────────────────────────────────────────────────────────────────────────────
+// Teacher avatar that shows their photo; when editable, tapping it uploads a new one.
+function TeacherPhoto({ teacher, size = 36, editable, onError }) {
+  const [busy, setBusy] = useState(false);
+  const fileRef = useRef(null);
+  const name = teacher.name || teacher.email;
+  const avatar = <Avatar child={{ name }} size={size} photoUrl={teacher.photoUrl || null} />;
+  if (!editable) return avatar;
+  const pick = async e => {
+    const file = e.target.files?.[0]; e.target.value = "";
+    if (!file) return;
+    setBusy(true);
+    try {
+      const url = await uploadPhoto(`photos/t_${teacher.id}`, file);
+      await update(dbRef(db, orgPath(`teachers/${teacher._key || teacher.id}`)), { photoUrl: url });
+    } catch (err) { console.error(err); onError && onError(`Couldn't upload ${name}'s photo. Please try again.`); }
+    setBusy(false);
+  };
+  return (
+    <button type="button" onClick={() => fileRef.current?.click()} disabled={busy}
+      aria-label={teacher.photoUrl ? `Change photo of ${name}` : `Add a photo of ${name}`} title={teacher.photoUrl ? "Change photo" : "Add photo"}
+      style={{ position: "relative", padding: 0, border: "none", background: "none", borderRadius: "50%", cursor: "pointer", flexShrink: 0, opacity: busy ? 0.5 : 1, lineHeight: 0 }}>
+      {avatar}
+      <span style={{ position: "absolute", right: -3, bottom: -3, width: 18, height: 18, borderRadius: "50%", background: T.teal, border: "2px solid #fff", display: "flex", alignItems: "center", justifyContent: "center" }}>
+        <Icon name="camera" size={10} color="#fff" />
+      </span>
+      <input ref={fileRef} type="file" accept="image/*" style={{ display: "none" }} onChange={pick} />
+    </button>
+  );
+}
+
 function timeOf(ms) { return ms ? new Date(ms).toTimeString().slice(0, 5) : ""; }
 
 function TeacherAttendance({ currentUser, teacherName, sessionKey, sessionDate, isSunday }) {
@@ -2226,7 +2376,7 @@ function TeacherAttendance({ currentUser, teacherName, sessionKey, sessionDate, 
     const onErr = e => { console.error(e); setError("Couldn't load teacher attendance. Check your connection and try again."); setLoading(false); };
     const unsubT = onValue(dbRef(db, orgPath("teachers")), snap => {
       const d = snap.val() || {};
-      setTeachers(Object.entries(d).map(([k, t]) => ({ ...t, id: t.uid || k })).filter(t => t.name || t.email)
+      setTeachers(Object.entries(d).map(([k, t]) => ({ ...t, id: t.uid || k, _key: k })).filter(t => t.name || t.email)
         .sort((a, b) => (a.name || a.email || "").localeCompare(b.name || b.email || "")));
       setLoading(false);
     }, onErr);
@@ -2273,7 +2423,7 @@ function TeacherAttendance({ currentUser, teacherName, sessionKey, sessionDate, 
         </div>
         <p style={{ margin: "12px 0 0", fontSize: 12, color: T.slate500, lineHeight: 1.5 }}>
           {isSunday
-            ? "Tap a name to mark a teacher present. Teachers are also marked present automatically the first time they check in a child today."
+            ? "Tap a name to mark a teacher present. Teachers are also marked present automatically the first time they check in a child today. Tap a photo circle to add or change a teacher's photo."
             : "Teacher attendance can be marked on Sundays. This shows who served last Sunday."}
         </p>
       </div>
@@ -2291,10 +2441,11 @@ function TeacherAttendance({ currentUser, teacherName, sessionKey, sessionDate, 
             ? (rec.auto ? `Marked automatically at ${timeOf(rec.markedAt)} when they checked in a child` : `Marked by ${rec.markedBy === teacherName ? "you" : rec.markedBy} at ${timeOf(rec.markedAt)}`)
             : (isSunday ? "Not marked yet" : "Not present");
           return (
-            <button key={t.id} onClick={() => toggle(t)} disabled={!isSunday || busy === t.id}
+            <div key={t.id} style={{ display: "flex", alignItems: "center", gap: 12, minHeight: 60, padding: "10px 16px", borderTop: i ? "1px solid rgba(26,39,68,0.06)" : "none", background: rec ? "rgba(2,132,199,0.05)" : "transparent" }}>
+            <TeacherPhoto teacher={t} size={40} editable onError={setError} />
+            <button onClick={() => toggle(t)} disabled={!isSunday || busy === t.id}
               aria-pressed={!!rec}
-              style={{ display: "flex", alignItems: "center", gap: 12, width: "100%", minHeight: 60, padding: "10px 16px", border: "none", borderTop: i ? "1px solid rgba(26,39,68,0.06)" : "none", background: rec ? "rgba(2,132,199,0.05)" : "transparent", cursor: isSunday ? "pointer" : "default", textAlign: "left", fontFamily: FONT, opacity: busy === t.id ? 0.6 : 1 }}>
-              <Avatar child={{ name: t.name || t.email }} size={36} />
+              style={{ display: "flex", alignItems: "center", gap: 12, flex: 1, minWidth: 0, minHeight: 44, padding: 0, border: "none", background: "transparent", cursor: isSunday ? "pointer" : "default", textAlign: "left", fontFamily: FONT, opacity: busy === t.id ? 0.6 : 1 }}>
               <div style={{ flex: 1, minWidth: 0 }}>
                 <div style={{ fontSize: 14, fontWeight: 600, color: "#1A2744", display: "flex", alignItems: "center", gap: 6 }}>
                   <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{t.name || t.email}</span>
@@ -2307,6 +2458,7 @@ function TeacherAttendance({ currentUser, teacherName, sessionKey, sessionDate, 
                 {rec && <Icon name="check" size={16} color="#fff" />}
               </div>
             </button>
+            </div>
           );
         })}
       </div>
@@ -2344,7 +2496,7 @@ function TeacherAttendance({ currentUser, teacherName, sessionKey, sessionDate, 
 // ─────────────────────────────────────────────────────────────────────────────
 // SIDEBAR
 // ─────────────────────────────────────────────────────────────────────────────
-function Sidebar({ tab, setTab, teacherName, onSignOut, isAdmin, mobile, onClose }) {
+function Sidebar({ tab, setTab, teacherName, teacherPhoto, onSignOut, isAdmin, mobile, onClose }) {
   const nav = [
     { id: "checkin", icon: "checkin", label: "Check-In" },
     { id: "teachers", icon: "teachers", label: "Teachers" },
@@ -2399,7 +2551,7 @@ function Sidebar({ tab, setTab, teacherName, onSignOut, isAdmin, mobile, onClose
       {/* User */}
       <div style={{ padding: "16px 12px", borderTop: `1px solid ${T.sidebarAccent}` }}>
         <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 10, padding: "8px 12px" }}>
-          <Avatar child={{ name: teacherName }} size={32} />
+          <Avatar child={{ name: teacherName }} size={32} photoUrl={teacherPhoto} />
           <div style={{ flex: 1, minWidth: 0 }}>
             <div style={{ fontSize: 13, fontWeight: 500, color: T.slate300, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{teacherName}</div>
             <div style={{ fontSize: 11, color: T.slate500 }}>{isAdmin ? "Admin" : "Teacher"}</div>
@@ -2440,6 +2592,14 @@ export default function App() {
   const [calOpen, setCalOpen] = useState(null);
   const [dataLoading, setDataLoading] = useState(true);
   const [mobileSidebar, setMobileSidebar] = useState(false);
+  const [teacherPhoto, setTeacherPhoto] = useState(null);
+
+  // Signed-in teacher's own photo, kept live so it updates as soon as it's changed
+  useEffect(() => {
+    if (!user) { setTeacherPhoto(null); return; }
+    const q = query(dbRef(db, orgPath("teachers")), orderByChild("uid"), equalTo(user.uid));
+    return onValue(q, snap => { const v = snap.val(); const t = v && Object.values(v)[0]; setTeacherPhoto(t?.photoUrl || null); }, () => {});
+  }, [user]);
 
   // Auth
   useEffect(() => {
@@ -2663,14 +2823,14 @@ export default function App() {
 
       {/* Sidebar — desktop */}
       <div className="sidebar">
-        <Sidebar tab={tab} setTab={t => { setTab(t); setSearch(""); }} teacherName={teacherName} onSignOut={handleSignOut} isAdmin={isAdmin} />
+        <Sidebar tab={tab} setTab={t => { setTab(t); setSearch(""); }} teacherName={teacherName} teacherPhoto={teacherPhoto} onSignOut={handleSignOut} isAdmin={isAdmin} />
       </div>
 
       {/* Mobile sidebar overlay */}
       {mobileSidebar && (
         <div style={{ position: "fixed", inset: 0, zIndex: 300, display: "flex", paddingTop: "env(safe-area-inset-top, 0px)", background: "#1A2744" }}>
           <div style={{ width: 280, background: "linear-gradient(180deg, #1A2744 0%, #1E2F52 40%, #162240 80%, #111B35 100%)" }}>
-            <Sidebar tab={tab} setTab={t => { setTab(t); setSearch(""); }} teacherName={teacherName} onSignOut={handleSignOut} isAdmin={isAdmin} mobile onClose={() => setMobileSidebar(false)} />
+            <Sidebar tab={tab} setTab={t => { setTab(t); setSearch(""); }} teacherName={teacherName} teacherPhoto={teacherPhoto} onSignOut={handleSignOut} isAdmin={isAdmin} mobile onClose={() => setMobileSidebar(false)} />
           </div>
           <div style={{ flex: 1, background: "rgba(0,0,0,.5)" }} onClick={() => setMobileSidebar(false)} />
         </div>
