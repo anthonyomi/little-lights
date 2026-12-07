@@ -1909,8 +1909,17 @@ function AdminPanel({ currentUser, children = [], attendance = {}, sessionKey = 
 
   const removeTeacher = async t => {
     if (t.uid === currentUser.uid) { setError("You cannot remove yourself."); return; }
-    if (!window.confirm(`Remove ${t.name}?`)) return;
-    await remove(dbRef(db, orgPath(`teachers/${t.uid}`)));
+    if (!window.confirm(`Remove ${t.name}? They'll be signed out and won't be able to sign in again.`)) return;
+    try {
+      await remove(dbRef(db, orgPath(`teachers/${t._key}`)));
+      try { await deleteObject(storageRef(storage, `photos/t_${t.id}`)); } catch {}
+      setSuccess(`${t.name} has been removed.`);
+    } catch (e) { setError(`Couldn't remove ${t.name}: ${e.message}`); }
+  };
+
+  const toggleServing = async t => {
+    try { await update(dbRef(db, orgPath(`teachers/${t._key}`)), { notServing: t.notServing ? null : true }); }
+    catch (e) { setError(e.message); }
   };
 
   const inp = { width: "100%", border: `1.5px solid ${T.slate200}`, borderRadius: 8, padding: "9px 12px", fontSize: 14, fontFamily: FONT, background: T.white, color: T.slate800, outline: "none", boxSizing: "border-box", marginBottom: 10 };
@@ -1943,7 +1952,9 @@ function AdminPanel({ currentUser, children = [], attendance = {}, sessionKey = 
               <div style={{ flex: 1, minWidth: 0 }}>
                 <div style={{ fontWeight: 500, fontSize: 13, color: T.slate800 }}>{t.name} {t.uid === currentUser.uid && <Badge label="You" bg={T.tealLight} color={T.tealDark} />}</div>
                 <div style={{ fontSize: 11, color: T.slate400, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{t.email}</div>
+                {t.notServing && <div style={{ fontSize: 11, color: T.slate500, marginTop: 2 }}>Hidden from the Teachers tab · has access</div>}
               </div>
+              <Btn variant="secondary" small onClick={() => toggleServing(t)}>{t.notServing ? "Show" : "Hide"}</Btn>
               {t.uid !== currentUser.uid && <Btn variant="danger" small onClick={() => removeTeacher(t)}>Remove</Btn>}
             </div>
           ))}
@@ -1979,12 +1990,34 @@ function AdminPanel({ currentUser, children = [], attendance = {}, sessionKey = 
 // ─────────────────────────────────────────────────────────────────────────────
 // LOGIN SCREEN
 // ─────────────────────────────────────────────────────────────────────────────
-function LoginScreen() {
+// Find the signed-in person's teacher record: by key, then uid field, then email.
+// Backfills uid on older records so later lookups by uid work. null = not a teacher.
+async function findTeacherRecord(u) {
+  const direct = await get(dbRef(db, orgPath(`teachers/${u.uid}`)));
+  if (direct.exists()) return { ...direct.val(), _key: u.uid };
+  const base = dbRef(db, orgPath("teachers"));
+  const email = u.email || "";
+  for (const [field, value] of [["uid", u.uid], ["email", email], ["email", email.toLowerCase()]]) {
+    if (!value) continue;
+    const snap = await get(query(base, orderByChild(field), equalTo(value)));
+    if (snap.exists()) {
+      const [key, t] = Object.entries(snap.val())[0];
+      if (t.uid !== u.uid) await update(dbRef(db, orgPath(`teachers/${key}`)), { uid: u.uid }).catch(() => {});
+      return { ...t, uid: u.uid, _key: key };
+    }
+  }
+  return null;
+}
+
+const NOT_A_TEACHER = "This account isn't set up as a teacher here. If you think that's wrong, please ask your admin to invite you.";
+
+function LoginScreen({ notice }) {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
   const [googleLoading, setGoogleLoading] = useState(false);
+  useEffect(() => { if (notice?.text) { setError(notice.text); setLoading(false); setGoogleLoading(false); } }, [notice]);
 
   const handleLogin = async () => {
     if (!email || !password) { setError("Please enter your email and password."); return; }
@@ -2376,7 +2409,7 @@ function TeacherAttendance({ currentUser, teacherName, sessionKey, sessionDate, 
     const onErr = e => { console.error(e); setError("Couldn't load teacher attendance. Check your connection and try again."); setLoading(false); };
     const unsubT = onValue(dbRef(db, orgPath("teachers")), snap => {
       const d = snap.val() || {};
-      setTeachers(Object.entries(d).map(([k, t]) => ({ ...t, id: t.uid || k, _key: k })).filter(t => t.name || t.email)
+      setTeachers(Object.entries(d).map(([k, t]) => ({ ...t, id: t.uid || k, _key: k })).filter(t => (t.name || t.email) && !t.notServing)
         .sort((a, b) => (a.name || a.email || "").localeCompare(b.name || b.email || "")));
       setLoading(false);
     }, onErr);
@@ -2592,22 +2625,47 @@ export default function App() {
   const [calOpen, setCalOpen] = useState(null);
   const [dataLoading, setDataLoading] = useState(true);
   const [mobileSidebar, setMobileSidebar] = useState(false);
-  const [teacherPhoto, setTeacherPhoto] = useState(null);
+  const [selfTeacher, setSelfTeacher] = useState(null);
+  const [loginNotice, setLoginNotice] = useState(null);
+  const teacherPhoto = selfTeacher?.photoUrl || null;
 
-  // Signed-in teacher's own photo, kept live so it updates as soon as it's changed
+  // Signed-in teacher's own record, kept live: photo updates straight away, and
+  // someone removed as a teacher is signed out of any device they're still on.
   useEffect(() => {
-    if (!user) { setTeacherPhoto(null); return; }
+    if (!user) { setSelfTeacher(null); return; }
     const q = query(dbRef(db, orgPath("teachers")), orderByChild("uid"), equalTo(user.uid));
-    return onValue(q, snap => { const v = snap.val(); const t = v && Object.values(v)[0]; setTeacherPhoto(t?.photoUrl || null); }, () => {});
+    return onValue(q, async snap => {
+      const v = snap.val();
+      if (v) { const [key, t] = Object.entries(v)[0]; setSelfTeacher({ ...t, _key: key }); return; }
+      if (user.email === ADMIN_EMAIL) { setSelfTeacher(null); return; }
+      try {
+        const t = await findTeacherRecord(user);
+        if (t) { setSelfTeacher(t); return; }
+        setLoginNotice({ text: "You've been removed as a teacher, so you've been signed out. Please speak to your admin if this is a mistake.", at: Date.now() });
+        signOut(auth);
+      } catch {}
+    }, () => {});
   }, [user]);
 
   // Auth
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async u => {
+      if (u) {
+        // Only registered teachers (and the owner) may use the app. A lookup error
+        // (e.g. patchy church wifi) lets them in rather than locking them out.
+        let t = null, checked = false;
+        try { t = await findTeacherRecord(u); checked = true; } catch (e) { console.error("Teacher lookup failed:", e); }
+        if (checked && !t && u.email !== ADMIN_EMAIL) {
+          setLoginNotice({ text: NOT_A_TEACHER, at: Date.now() });
+          await signOut(auth);
+          setAuthLoading(false);
+          return;
+        }
+        setSelfTeacher(t);
+        setTeacherName(t?.name || u.email);
+      }
       setUser(u);
       if (u) {
-        const snap = await get(dbRef(db, orgPath(`teachers/${u.uid}`)));
-        setTeacherName(snap.exists() ? snap.val().name : u.email);
         // Scroll to top after login
         window.scrollTo({ top: 0, behavior: "instant" });
       }
@@ -2696,7 +2754,7 @@ export default function App() {
   // check a child in on a Sunday. Fire-and-forget — must never block check-in.
   const selfMarkedRef = useRef(null);
   const markSelfPresent = async () => {
-    if (!isSunday || !user || selfMarkedRef.current === sessionKey) return;
+    if (!isSunday || !user || selfTeacher?.notServing || selfMarkedRef.current === sessionKey) return;
     selfMarkedRef.current = sessionKey;
     try {
       const r = dbRef(db, orgPath(`teacherAttendance/${sessionKey}/${user.uid}`));
@@ -2779,7 +2837,7 @@ export default function App() {
     </div>
   );
 
-  if (!user) return <LoginScreen />;
+  if (!user) return <LoginScreen notice={loginNotice} />;
 
   const STYLES = `
     * { box-sizing: border-box; margin: 0; padding: 0; }
