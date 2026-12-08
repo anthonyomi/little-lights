@@ -2406,7 +2406,13 @@ function TeacherAttendance({ currentUser, teacherName, sessionKey, sessionDate, 
   const [openWeek, setOpenWeek] = useState(null);
 
   useEffect(() => {
-    const onErr = e => { console.error(e); setError("Couldn't load teacher attendance. Check your connection and try again."); setLoading(false); };
+    const onErr = e => {
+      console.error("Teacher attendance:", e);
+      setError(/permission/i.test(e?.message || e?.code || "")
+        ? "The database isn't allowing teacher attendance to be read or saved yet. Its security rules need a one-off update."
+        : "Couldn't load teacher attendance. Check your connection and try again.");
+      setLoading(false);
+    };
     const unsubT = onValue(dbRef(db, orgPath("teachers")), snap => {
       const d = snap.val() || {};
       setTeachers(Object.entries(d).map(([k, t]) => ({ ...t, id: t.uid || k, _key: k })).filter(t => (t.name || t.email) && !t.notServing)
@@ -2916,7 +2922,7 @@ export default function App() {
                   {birthdays.length} birthday{birthdays.length > 1 ? "s" : ""} this week
                 </div>
               )}
-              {absentees.length > 0 && (
+              {absentees.length > 0 && tab !== "teachers" && (
                 <div style={{ display: "flex", alignItems: "center", gap: 6, padding: "5px 12px", background: T.redLight, borderRadius: 20, fontSize: 12, color: T.red, fontWeight: 500 }}>
                   <Icon name="alert" size={14} color={T.red} />
                   {absentees.length} absent 3+ weeks
@@ -2925,7 +2931,7 @@ export default function App() {
             </div>
           </div>
           {/* Mobile alerts — slim banner below topbar, only visible on mobile */}
-          {(birthdays.length > 0 || absentees.length > 0) && (
+          {(birthdays.length > 0 || (absentees.length > 0 && tab !== "teachers")) && (
             <div className="mobile-alerts" style={{ display: "none", gap: 6, padding: "6px 16px 8px", flexWrap: "wrap" }}>
               {birthdays.length > 0 && (
                 <div style={{ display: "inline-flex", alignItems: "center", gap: 5, padding: "4px 10px", background: "#FEF9C3", borderRadius: 20, fontSize: 11, color: "#854D0E", fontWeight: 500 }}>
@@ -2933,7 +2939,7 @@ export default function App() {
                   {birthdays.length} birthday{birthdays.length > 1 ? "s" : ""} this week
                 </div>
               )}
-              {absentees.length > 0 && (
+              {absentees.length > 0 && tab !== "teachers" && (
                 <div style={{ display: "inline-flex", alignItems: "center", gap: 5, padding: "4px 10px", background: T.redLight, borderRadius: 20, fontSize: 11, color: T.red, fontWeight: 500 }}>
                   <Icon name="alert" size={12} color={T.red} />
                   {absentees.length} absent 3+ weeks
