@@ -1482,6 +1482,7 @@ function SuperAdminPortal({ currentUser }) {
   const [activeSection, setActiveSection] = useState("overview");
   const [orgs, setOrgs] = useState({});       // { orgId: { children, teachers, attendance, settings } }
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState(false);
   const [selectedOrg, setSelectedOrg] = useState(null);
   const [broadcastText, setBroadcastText] = useState("");
   const [broadcastType, setBroadcastType] = useState("info");
@@ -1495,7 +1496,7 @@ function SuperAdminPortal({ currentUser }) {
       const data = snap.val() || {};
       setOrgs(data);
       setLoading(false);
-    });
+    }, e => { console.error("Super Admin orgs:", e); setLoadError(true); setLoading(false); });
     return () => unsub();
   }, []);
 
@@ -1583,6 +1584,12 @@ function SuperAdminPortal({ currentUser }) {
         <div style={{ ...glassCard, padding: 32, textAlign: "center", color: T.slate400 }}>
           <div style={{ fontSize: 28, marginBottom: 8 }}>⏳</div>
           <div style={{ fontSize: 14 }}>Loading all organisations…</div>
+        </div>
+      )}
+
+      {loadError && (
+        <div style={{ ...glassCard, padding: 20, marginBottom: 16, color: T.red, fontSize: 13 }}>
+          Couldn't load the organisations. The database rules need to let the Super Admin read all organisations.
         </div>
       )}
 
@@ -2650,7 +2657,13 @@ export default function App() {
         setLoginNotice({ text: "You've been removed as a teacher, so you've been signed out. Please speak to your admin if this is a mistake.", at: Date.now() });
         signOut(auth);
       } catch {}
-    }, () => {});
+    }, e => {
+      // Once removed, the rules stop this account reading the teacher list at all
+      if (user.email !== ADMIN_EMAIL && /permission/i.test(e?.message || e?.code || "")) {
+        setLoginNotice({ text: "You've been removed as a teacher, so you've been signed out. Please speak to your admin if this is a mistake.", at: Date.now() });
+        signOut(auth);
+      }
+    });
   }, [user]);
 
   // Auth
@@ -2660,7 +2673,13 @@ export default function App() {
         // Only registered teachers (and the owner) may use the app. A lookup error
         // (e.g. patchy church wifi) lets them in rather than locking them out.
         let t = null, checked = false;
-        try { t = await findTeacherRecord(u); checked = true; } catch (e) { console.error("Teacher lookup failed:", e); }
+        try { t = await findTeacherRecord(u); checked = true; }
+        catch (e) {
+          // The database rules only let registered teachers read the teacher list,
+          // so "permission denied" here means this account isn't a teacher.
+          if (/permission/i.test(e?.message || e?.code || "")) checked = true;
+          else console.error("Teacher lookup failed:", e);
+        }
         if (checked && !t && u.email !== ADMIN_EMAIL) {
           setLoginNotice({ text: NOT_A_TEACHER, at: Date.now() });
           await signOut(auth);

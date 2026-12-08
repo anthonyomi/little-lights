@@ -1,0 +1,76 @@
+{
+  "rules": {
+    "orgs": {
+      ".read": "auth != null && auth.token.email === 'anthony.omisade@yahoo.co.uk'",
+      "$orgId": {
+        "children": {
+          ".read": "auth != null && (root.child('orgs/' + $orgId + '/teachers/' + auth.uid).exists() || auth.token.email === 'anthony.omisade@yahoo.co.uk')",
+          "$childId": {
+            ".write": "auth != null && (root.child('orgs/' + $orgId + '/teachers/' + auth.uid).exists() || auth.token.email === 'anthony.omisade@yahoo.co.uk') && (newData.exists() || root.child('orgs/' + $orgId + '/teachers/' + auth.uid + '/role').val() === 'admin' || auth.token.email === 'anthony.omisade@yahoo.co.uk')",
+            ".validate": "newData.hasChildren(['id', 'name', 'gender']) && newData.child('name').isString() && newData.child('name').val().length > 0 && newData.child('gender').isString()"
+          }
+        },
+        "attendance": {
+          ".read": "auth != null && (root.child('orgs/' + $orgId + '/teachers/' + auth.uid).exists() || auth.token.email === 'anthony.omisade@yahoo.co.uk')",
+          "$date": {
+            ".write": "auth != null && (root.child('orgs/' + $orgId + '/teachers/' + auth.uid).exists() || auth.token.email === 'anthony.omisade@yahoo.co.uk')",
+            "$childId": {
+              ".validate": "newData.hasChildren(['in']) && newData.child('in').isString()"
+            }
+          }
+        },
+        "teacherAttendance": {
+          ".read": "auth != null && (root.child('orgs/' + $orgId + '/teachers/' + auth.uid).exists() || auth.token.email === 'anthony.omisade@yahoo.co.uk')",
+          "$date": {
+            "$teacherUid": {
+              ".write": "auth != null && (root.child('orgs/' + $orgId + '/teachers/' + auth.uid).exists() || auth.token.email === 'anthony.omisade@yahoo.co.uk')",
+              ".validate": "newData.hasChildren(['name', 'markedAt']) && newData.child('name').isString() && newData.child('markedAt').isNumber()"
+            }
+          }
+        },
+        "activityLog": {
+          ".read": "auth != null && (root.child('orgs/' + $orgId + '/teachers/' + auth.uid).exists() || auth.token.email === 'anthony.omisade@yahoo.co.uk')",
+          ".write": "auth != null && (root.child('orgs/' + $orgId + '/teachers/' + auth.uid).exists() || auth.token.email === 'anthony.omisade@yahoo.co.uk')"
+        },
+        "teachers": {
+          ".read": "auth != null && (root.child('orgs/' + $orgId + '/teachers/' + auth.uid).exists() || auth.token.email === 'anthony.omisade@yahoo.co.uk')",
+          "$teacherId": {
+            ".write": "auth != null && (auth.token.email === 'anthony.omisade@yahoo.co.uk' || root.child('orgs/' + $orgId + '/teachers/' + auth.uid + '/role').val() === 'admin')",
+            ".validate": "newData.hasChildren(['uid', 'name', 'email']) && newData.child('name').isString() && newData.child('email').isString()",
+            "photoUrl": {
+              ".write": "auth != null && (root.child('orgs/' + $orgId + '/teachers/' + auth.uid).exists() || auth.token.email === 'anthony.omisade@yahoo.co.uk')",
+              ".validate": "newData.isString()"
+            }
+          }
+        }
+      }
+    },
+    "teachers": {
+      ".read": "auth != null",
+      "$teacherId": {
+        ".write": "auth != null",
+        ".validate": "newData.hasChildren(['uid', 'name', 'email'])"
+      }
+    },
+    "superAdmin": {
+      ".read": "auth != null && auth.token.email === 'anthony.omisade@yahoo.co.uk'",
+      ".write": "auth != null && auth.token.email === 'anthony.omisade@yahoo.co.uk'"
+    },
+    "children": {
+      ".read": "auth != null",
+      "$childId": {
+        ".write": "auth != null"
+      }
+    },
+    "attendance": {
+      ".read": "auth != null",
+      "$date": {
+        ".write": "auth != null"
+      }
+    },
+    "activityLog": {
+      ".read": "auth != null",
+      ".write": "auth != null"
+    }
+  }
+}
