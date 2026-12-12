@@ -2018,6 +2018,14 @@ async function findTeacherRecord(u) {
 
 const NOT_A_TEACHER = "This account isn't set up as a teacher here. If you think that's wrong, please ask your admin to invite you.";
 
+// iOS 26+ home-screen apps blur the top of the page unless WebKit finds a solid,
+// fixed, (almost) full-width element at the very top. This strip is that element:
+// iOS then paints the status bar in its colour instead of a frosted band.
+const TOP_OFFSET = "calc(env(safe-area-inset-top, 0px) + 12px)";
+function StatusBarStrip({ color = "#1A2744" }) {
+  return <div aria-hidden="true" style={{ position: "fixed", top: 0, left: 0, right: 0, height: TOP_OFFSET, background: color, zIndex: 950 }} />;
+}
+
 function LoginScreen({ notice }) {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -2066,7 +2074,8 @@ function LoginScreen({ notice }) {
   };
 
   return (
-    <div style={{ minHeight: "100vh", display: "flex", alignItems: "center", justifyContent: "center", fontFamily: FONT, background: `linear-gradient(135deg, ${T.teal} 0%, ${T.tealDark} 60%, #1A2744 100%)`, padding: 20 }}>
+    <div style={{ minHeight: "100vh", display: "flex", alignItems: "center", justifyContent: "center", fontFamily: FONT, background: `linear-gradient(135deg, ${T.teal} 0%, ${T.tealDark} 60%, #1A2744 100%)`, padding: 20, paddingTop: `calc(${TOP_OFFSET} + 20px)` }}>
+      <StatusBarStrip color={T.tealDark} />
       <style>{`
         @import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@300;400;500;600;700&family=DM+Serif+Display&display=swap');
         * { box-sizing: border-box; }
@@ -2553,7 +2562,7 @@ function Sidebar({ tab, setTab, teacherName, teacherPhoto, onSignOut, isAdmin, m
   ];
 
   return (
-    <div style={{ width: mobile ? "100%" : 240, background: "linear-gradient(180deg, #1A2744 0%, #1E2F52 40%, #162240 80%, #111B35 100%)", display: "flex", flexDirection: "column", height: mobile ? "auto" : undefined, minHeight: mobile ? "100%" : undefined, flexShrink: 0, position: mobile ? "relative" : "fixed", left: 0, top: mobile ? 0 : "env(safe-area-inset-top, 0px)", bottom: 0, zIndex: 200, overflow: "hidden" }}>
+    <div style={{ width: mobile ? "100%" : 240, background: "linear-gradient(180deg, #1A2744 0%, #1E2F52 40%, #162240 80%, #111B35 100%)", display: "flex", flexDirection: "column", height: mobile ? "auto" : undefined, minHeight: mobile ? "100%" : undefined, flexShrink: 0, position: mobile ? "relative" : "fixed", left: 0, top: mobile ? 0 : TOP_OFFSET, bottom: 0, zIndex: 200, overflow: "hidden" }}>
       {/* Logo */}
       <div style={{ padding: "28px 20px 20px", borderBottom: `1px solid ${T.sidebarAccent}` }}>
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
@@ -2854,6 +2863,7 @@ export default function App() {
   // Loading
   if (authLoading) return (
     <div style={{ minHeight: "100vh", display: "flex", alignItems: "center", justifyContent: "center", background: T.slate900, fontFamily: FONT }}>
+      <StatusBarStrip color={T.slate900} />
       <style>{`* { box-sizing: border-box; } @keyframes spin{from{transform:rotate(0)}to{transform:rotate(360deg)}}`}</style>
       <div style={{ textAlign: "center", color: T.slate400 }}>
         <div style={{ width: 32, height: 32, border: `3px solid ${T.teal}`, borderTopColor: "transparent", borderRadius: "50%", animation: "spin 1s linear infinite", margin: "0 auto 16px" }} />
@@ -2902,7 +2912,7 @@ export default function App() {
       <style>{STYLES}</style>
 
       {/* Status bar band — solid navy behind the iOS status bar when launched from the home screen */}
-      <div aria-hidden="true" style={{ position: "fixed", top: 0, left: 0, right: 0, height: "env(safe-area-inset-top, 0px)", background: "#1A2744", zIndex: 950, pointerEvents: "none" }} />
+      <StatusBarStrip />
 
       {/* Sidebar — desktop */}
       <div className="sidebar">
@@ -2911,7 +2921,7 @@ export default function App() {
 
       {/* Mobile sidebar overlay */}
       {mobileSidebar && (
-        <div style={{ position: "fixed", inset: 0, zIndex: 300, display: "flex", paddingTop: "env(safe-area-inset-top, 0px)", background: "#1A2744" }}>
+        <div style={{ position: "fixed", inset: 0, zIndex: 300, display: "flex", paddingTop: TOP_OFFSET, background: "#1A2744" }}>
           <div style={{ width: 280, background: "linear-gradient(180deg, #1A2744 0%, #1E2F52 40%, #162240 80%, #111B35 100%)" }}>
             <Sidebar tab={tab} setTab={t => { setTab(t); setSearch(""); }} teacherName={teacherName} teacherPhoto={teacherPhoto} onSignOut={handleSignOut} isAdmin={isAdmin} mobile onClose={() => setMobileSidebar(false)} />
           </div>
@@ -2920,9 +2930,9 @@ export default function App() {
       )}
 
       {/* Main content */}
-      <div className="main-content" style={{ flex: 1, marginLeft: 240, minHeight: "100vh", paddingTop: "env(safe-area-inset-top, 0px)", display: "flex", flexDirection: "column" }}>
+      <div className="main-content" style={{ flex: 1, marginLeft: 240, minHeight: "100vh", paddingTop: TOP_OFFSET, display: "flex", flexDirection: "column" }}>
         {/* Top bar */}
-        <div style={{ background: "rgba(218,234,246,0.85)", backdropFilter: "blur(20px)", WebkitBackdropFilter: "blur(20px)", borderBottom: "1px solid rgba(255,255,255,0.6)", flexShrink: 0, position: "sticky", top: "env(safe-area-inset-top, 0px)", zIndex: 100 }}>
+        <div style={{ background: "rgba(218,234,246,0.85)", backdropFilter: "blur(20px)", WebkitBackdropFilter: "blur(20px)", borderBottom: "1px solid rgba(255,255,255,0.6)", flexShrink: 0, position: "sticky", top: TOP_OFFSET, zIndex: 100 }}>
           <div style={{ height: 60, display: "flex", alignItems: "center", padding: "0 24px", gap: 16 }}>
             <button onClick={() => setMobileSidebar(true)} style={{ display: "none", background: "none", border: "none", cursor: "pointer", color: T.slate600, padding: 4 }} className="mobile-menu">
               <Icon name="menu" size={20} />
