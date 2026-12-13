@@ -2640,6 +2640,7 @@ export default function App() {
   const [historyLoaded, setHistoryLoaded] = useState(false);
   const [activityLog, setActivityLog] = useState([]);
   const [search, setSearch] = useState("");
+  const [checkinStatus, setCheckinStatus] = useState("all"); // all | here | waiting | out
   const [childFilter, setChildFilter] = useState({ group: "all", gender: "all", visitor: false });
   const [modal, setModal] = useState(null);
   const [collectorModal, setCollectorModal] = useState(null); // { childId }
@@ -2853,6 +2854,16 @@ export default function App() {
     if (childFilter.visitor && !c.visitor) return false;
     return true;
   }).sort((a, b) => a.name.split(" ")[0].localeCompare(b.name.split(" ")[0]));
+
+  // Check-In tab: optional filter by where each child is in today's session
+  const statusOf = id => { const r = liveSessionAtt[id]; return !r?.in ? "waiting" : r.out ? "out" : "here"; };
+  const checkinCounts = { all: 0, here: 0, waiting: 0, out: 0 };
+  const checkinList = [];
+  filtered.forEach(c => {
+    const st = statusOf(c.id);
+    checkinCounts.all++; checkinCounts[st]++;
+    if (checkinStatus === "all" || checkinStatus === st) checkinList.push(c);
+  });
 
   // Alerts
   const birthdays = children.filter(c => isBirthdayThisWeek(c.dob));
@@ -3153,11 +3164,41 @@ export default function App() {
                 </button>
               </div>
 
+              {/* ── STATUS FILTER ── */}
+              <div role="group" aria-label="Show children" style={{ display: "flex", gap: 8, flexWrap: "wrap", margin: "-12px 0 20px" }}>
+                {[
+                  { id: "all", label: "All", color: "#1A2744", bg: "#1A2744" },
+                  { id: "here", label: "Still here", color: "#047857", bg: "#059669" },
+                  { id: "waiting", label: "Not arrived", color: T.slate600, bg: T.slate600 },
+                  { id: "out", label: "Checked out", color: T.slate600, bg: T.slate500 },
+                ].map(f => {
+                  const on = checkinStatus === f.id;
+                  return (
+                    <button key={f.id} onClick={() => setCheckinStatus(f.id)} aria-pressed={on}
+                      style={{ display: "flex", alignItems: "center", gap: 6, padding: "7px 14px", minHeight: 36, borderRadius: 20, fontSize: 13, fontWeight: 600, fontFamily: FONT, cursor: "pointer",
+                        border: on ? `1.5px solid ${f.bg}` : "1.5px solid rgba(255,255,255,0.95)",
+                        background: on ? f.bg : "rgba(255,255,255,0.88)", color: on ? "#fff" : f.color,
+                        boxShadow: "0 1px 4px rgba(26,39,68,0.06)" }}>
+                      {f.label}
+                      <span style={{ fontSize: 12, fontWeight: 700, padding: "0 7px", borderRadius: 10, background: on ? "rgba(255,255,255,0.22)" : "rgba(26,39,68,0.06)" }}>{checkinCounts[f.id]}</span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {!dataLoading && checkinStatus !== "all" && checkinList.length === 0 && (
+                <div style={{ textAlign: "center", padding: "40px 20px", color: T.slate500, fontSize: 14, background: "rgba(255,255,255,0.6)", borderRadius: 14 }}>
+                  {checkinStatus === "here" ? (checkinCounts.out > 0 ? "Everyone has been checked out." : "No children are checked in right now.")
+                    : checkinStatus === "waiting" ? "Every child has arrived." : "No children have been checked out yet."}
+                  <div style={{ marginTop: 12 }}><button onClick={() => setCheckinStatus("all")} style={{ background: "none", border: "none", color: T.teal, fontWeight: 600, fontSize: 13, fontFamily: FONT, cursor: "pointer" }}>Show all children</button></div>
+                </div>
+              )}
+
               {dataLoading && <div style={{ textAlign: "center", padding: 60, color: T.slate400 }}>Loading…</div>}
 
               {/* ── GROUP: Nursery + Juniors ── */}
               {["Nursery", "Juniors"].map(groupName => {
-                const groupChildren = filtered.filter(c => getAgeGroup(liveAge(c))?.label === groupName);
+                const groupChildren = checkinList.filter(c => getAgeGroup(liveAge(c))?.label === groupName);
                 if (!groupChildren.length) return null;
                 const groupAccent = groupName === "Nursery" ? "#7C3AED" : "#059669";
                 const groupAccentBg = groupName === "Nursery" ? "rgba(124,58,237,0.08)" : "rgba(5,150,105,0.08)";
@@ -3253,13 +3294,13 @@ export default function App() {
               })}
 
               {/* ── Unassigned (no age) ── */}
-              {filtered.filter(c => !getAgeGroup(liveAge(c))).length > 0 && (
+              {checkinList.filter(c => !getAgeGroup(liveAge(c))).length > 0 && (
                 <div style={{ marginBottom: 28 }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 12 }}>
                     <h3 style={{ margin: 0, fontSize: 12, fontWeight: 700, color: T.slate400 }}>No Age Group</h3>
                     <div style={{ flex: 1, height: 1, background: T.slate200 }} />
                   </div>
-                  {filtered.filter(c => !getAgeGroup(liveAge(c))).map(child => {
+                  {checkinList.filter(c => !getAgeGroup(liveAge(c))).map(child => {
                     const rec = liveSessionAtt[child.id];
                     const isIn = rec?.in && !rec?.out;
                     const isDone = rec?.in && rec?.out;
